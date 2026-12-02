@@ -138,16 +138,19 @@ struct ContentView: View {
             // `bannerStripInset` gap above the ad) so it never reads as part of the
             // app's controls. See `bannerClearGap` for the space above the strip.
             let bannerSize = BannerAdView.size(forWidth: availableWidth)
-            if !ScreenshotMode.isActive {
+            if !ScreenshotMode.hidesBanner {
             GeometryReader { geo in
                 VStack(spacing: 0) {
                     Color.clear.frame(height: Self.bannerStripInset)
                     BannerAdView(adSize: bannerSize)
                         .frame(width: geo.size.width, height: bannerSize.size.height, alignment: .center)
                 }
-                .background(Color(UIColor.tertiarySystemBackground)) // Use system background color for consistent contrast
+                // The strip's background runs to the screen edge, but the ad itself stays
+                // above the home indicator: a swipe home that starts on the ad could count
+                // as an accidental click (AdMob invalid-click policy). Matters more with
+                // the large banner, whose bottom edge would otherwise sit on the indicator.
+                .background(Color(UIColor.tertiarySystemBackground).ignoresSafeArea(edges: .bottom))
                 .overlay(alignment: .top) { Divider() } // Subtle divider to delineate content and ad area
-                .ignoresSafeArea(edges: .bottom) // Allow the banner to extend to the bottom edge safely
                 .onAppear { availableWidth = geo.size.width } // Initialize width on first layout
                 .onChangeCompat(of: geo.size.width) { newWidth in availableWidth = newWidth } // Update width as the device rotates or layout changes
             }
@@ -259,7 +262,7 @@ struct ContentView: View {
     /// Space the conversation screen leaves at the bottom for the ad strip and
     /// the clear gap above it.
     private var bannerHeight: CGFloat {
-        ScreenshotMode.isActive ? 0
+        ScreenshotMode.hidesBanner ? 0
             : BannerAdView.size(forWidth: availableWidth).size.height + Self.bannerStripInset + Self.bannerClearGap
     }
 
