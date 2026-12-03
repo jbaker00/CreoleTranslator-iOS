@@ -6,6 +6,8 @@
 //  open straight to a screen for App Store / Custom Product Page screenshots.
 //  Screenshot mode also counts as consented, so the consent sheet never appears.
 //  Add `-shotInput text` to open in typing mode.
+//  Add `-shotBanner YES` to keep the ad strip, for checking banner layout (store
+//  screenshots leave it out).
 //  Scenes: medical, travel, family, learn, church (result cards), phrasebook-<Category>.
 //
 
@@ -19,6 +21,16 @@ enum ScreenshotMode {
 #endif
 
     static var isActive: Bool { scene != nil }
+
+    /// Screenshot mode normally hides the banner; `-shotBanner YES` keeps it so the
+    /// conversation layout can be checked against the ad strip (large-banner test).
+    static var hidesBanner: Bool {
+#if DEBUG
+        isActive && !UserDefaults.standard.bool(forKey: "shotBanner")
+#else
+        false
+#endif
+    }
 
     /// `-shotRecording YES`: draw the source language's mic card as if it were
     /// recording, so that state can be reviewed without a microphone.

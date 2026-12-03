@@ -109,7 +109,7 @@ struct ContentView: View {
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                         // leave room for the banner (adaptive height, usually taller than 50)
-                        Spacer(minLength: BannerAdView.size(forWidth: availableWidth).size.height + 30)
+                        Spacer(minLength: BannerAdView.size(forWidth: availableWidth).size.height + Self.bannerStripInset + 30)
                     }
                 }
                 .dismissKeyboardOnScroll()
@@ -134,18 +134,27 @@ struct ContentView: View {
             }
 
             // Host the banner in a GeometryReader so the adaptive size tracks the current width.
+            // The ad sits in its own strip (divider on top, distinct background, a
+            // `bannerStripInset` gap above the ad) so it never reads as part of the
+            // app's controls. See `bannerClearGap` for the space above the strip.
             let bannerSize = BannerAdView.size(forWidth: availableWidth)
-            if !ScreenshotMode.isActive {
+            if !ScreenshotMode.hidesBanner {
             GeometryReader { geo in
-                BannerAdView(adSize: bannerSize)
-                    .frame(width: geo.size.width, height: bannerSize.size.height, alignment: .center)
-                    .background(Color(UIColor.tertiarySystemBackground)) // Use system background color for consistent contrast
-                    .overlay(alignment: .top) { Divider() } // Subtle divider to delineate content and ad area
-                    .ignoresSafeArea(edges: .bottom) // Allow the banner to extend to the bottom edge safely
-                    .onAppear { availableWidth = geo.size.width } // Initialize width on first layout
-                    .onChangeCompat(of: geo.size.width) { newWidth in availableWidth = newWidth } // Update width as the device rotates or layout changes
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: Self.bannerStripInset)
+                    BannerAdView(adSize: bannerSize)
+                        .frame(width: geo.size.width, height: bannerSize.size.height, alignment: .center)
+                }
+                // The strip's background runs to the screen edge, but the ad itself stays
+                // above the home indicator: a swipe home that starts on the ad could count
+                // as an accidental click (AdMob invalid-click policy). Matters more with
+                // the large banner, whose bottom edge would otherwise sit on the indicator.
+                .background(Color(UIColor.tertiarySystemBackground).ignoresSafeArea(edges: .bottom))
+                .overlay(alignment: .top) { Divider() } // Subtle divider to delineate content and ad area
+                .onAppear { availableWidth = geo.size.width } // Initialize width on first layout
+                .onChangeCompat(of: geo.size.width) { newWidth in availableWidth = newWidth } // Update width as the device rotates or layout changes
             }
-            .frame(height: bannerSize.size.height, alignment: .bottom) // Constrain the GeometryReader's height so it doesn't take over the layout
+            .frame(height: bannerSize.size.height + Self.bannerStripInset, alignment: .bottom) // Constrain the GeometryReader's height so it doesn't take over the layout
             }
 
         }
@@ -242,8 +251,19 @@ struct ContentView: View {
     private var canTranslate: Bool { !isProcessing && privacyConsent.hasConsented }
     /// Before the first sentence the mic owns the screen.
     private var showsHero: Bool { turns.isEmpty && inputMode == .voice }
+    /// AdMob "Site Behavior: Navigation": ads must not sit where they could be
+    /// mistaken for app controls. Just talk puts the mic, "Ekri" and the typing
+    /// row at the bottom of the screen, right above the ad, so keep a clear gap of
+    /// plain background between them and the ad strip, plus a gap inside the strip
+    /// above the ad. Mirrors Android `BannerAd.kt` (1.13: 24 dp + 12 dp).
+    private static let bannerClearGap: CGFloat = 24
+    private static let bannerStripInset: CGFloat = 12
+
+    /// Space the conversation screen leaves at the bottom for the ad strip and
+    /// the clear gap above it.
     private var bannerHeight: CGFloat {
-        ScreenshotMode.isActive ? 0 : BannerAdView.size(forWidth: availableWidth).size.height
+        ScreenshotMode.hidesBanner ? 0
+            : BannerAdView.size(forWidth: availableWidth).size.height + Self.bannerStripInset + Self.bannerClearGap
     }
 
     private var speakPrompt: (kreyol: String, other: String) {

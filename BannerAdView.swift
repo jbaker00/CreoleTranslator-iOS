@@ -7,6 +7,44 @@
 
 import SwiftUI
 import GoogleMobileAds
+import FirebaseRemoteConfig
+import FirebaseAnalytics
+
+/// Firebase A/B test: Google's large anchored adaptive banner (up to 20% of the
+/// screen height, can show video) against the standard anchored adaptive banner.
+///
+/// Remote Config key `ios_large_banner` (Bool, default false) is set per variant by
+/// the Firebase A/B experiment. The value is read once per launch from what the
+/// previous launch fetched, so the banner never changes size mid-session: a new
+/// user sees the standard banner for their first session, then their variant.
+/// DEBUG: launch with `-largeBanner YES` (or NO) to force a variant.
+enum BannerExperiment {
+    static let remoteConfigKey = "ios_large_banner"
+    private static let savedKey = "largeBannerVariant"
+
+    /// Which banner this launch shows. Fixed for the whole session.
+    static let usesLargeBanner: Bool = {
+#if DEBUG
+        // Launch arguments arrive as strings ("YES"), so test for presence, then read as Bool.
+        if UserDefaults.standard.object(forKey: "largeBanner") != nil {
+            return UserDefaults.standard.bool(forKey: "largeBanner")
+        }
+#endif
+        return UserDefaults.standard.bool(forKey: savedKey)
+    }()
+
+    /// Call once at launch, after `FirebaseApp.configure()`. Tags analytics with the
+    /// variant shown this session, then fetches the variant for the next launch.
+    static func start() {
+        Analytics.setUserProperty(usesLargeBanner ? "large" : "standard", forName: "banner_size")
+        let config = RemoteConfig.remoteConfig()
+        config.setDefaults([remoteConfigKey: NSNumber(value: false)])
+        config.fetchAndActivate { _, _ in
+            let large = config.configValue(forKey: remoteConfigKey).boolValue
+            UserDefaults.standard.set(large, forKey: savedKey)
+        }
+    }
+}
 
 /// Real AdMob banner ad view that loads and displays ads.
 /// Uses an anchored adaptive size: it fills the full width and earns more than fixed 320×50.
@@ -16,12 +54,20 @@ struct BannerAdView: UIViewRepresentable {
     // Google's test unit — clicking real ads on our own devices risks AdMob invalid-traffic flags.
     let adUnitID: String = "ca-app-pub-3940256099942544/2435281174"
 #else
-    let adUnitID: String = "ca-app-pub-7871017136061682/3584044139"
+    /// The large banner has its own ad unit so AdMob reports its eCPM, CTR and
+    /// earnings separately from the standard banner.
+    let adUnitID: String = BannerExperiment.usesLargeBanner
+        ? "ca-app-pub-7871017136061682/3298392698" // CreoleTranslatorBannerLarge
+        : "ca-app-pub-7871017136061682/3584044139"
 #endif
 
     /// Adaptive size for the given container width. Must be called on the main thread.
     static func size(forWidth width: CGFloat) -> AdSize {
-        currentOrientationAnchoredAdaptiveBanner(width: width)
+        BannerExperiment.usesLargeBanner
+            ? largeAnchoredAdaptiveBanner(width: width)
+            // The size the app has always used (50–90 pt). SDK 13 deprecates it in
+            // favour of the large size; keep it until the A/B test has a winner.
+            : currentOrientationAnchoredAdaptiveBanner(width: width)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
