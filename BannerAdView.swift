@@ -70,9 +70,16 @@ struct BannerAdView: UIViewRepresentable {
             : currentOrientationAnchoredAdaptiveBanner(width: width)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(adUnitID: adUnitID) }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, BannerViewDelegate {
+        let adUnitID: String
+        init(adUnitID: String) { self.adUnitID = adUnitID }
+
+        func bannerView(_ bannerView: BannerView, didRecordPaidEventWith value: AdValue) {
+            AdRevenue.log(value, format: "banner", adUnitID: adUnitID, responseInfo: bannerView.responseInfo)
+        }
+
         /// The size we last requested. BannerView.adSize can't be used for this: right
         /// after init it reads back 0×0 for adaptive sizes, and re-setting it then
         /// re-loads the ad at double the size (880pt wide on a 440pt screen, clipped).
@@ -83,6 +90,7 @@ struct BannerAdView: UIViewRepresentable {
         let bannerView = BannerView(adSize: adSize)
         bannerView.adUnitID = adUnitID
         bannerView.rootViewController = UIApplication.shared.firstKeyWindowRootViewController()
+        bannerView.delegate = context.coordinator
         context.coordinator.requestedSize = adSize.size
         bannerView.load(Request())
         return bannerView
@@ -94,6 +102,29 @@ struct BannerAdView: UIViewRepresentable {
         context.coordinator.requestedSize = adSize.size
         uiView.adSize = adSize
         uiView.load(Request())
+    }
+}
+
+/// Sends each ad's earnings to Firebase Analytics as an `ad_impression` event.
+///
+/// Linking AdMob to Firebase is supposed to log these automatically, but on iOS
+/// none arrived (GA4 had Android's ad_impression events only, Dec 2026), so the
+/// A/B test's "Estimated ad revenue" goal read $0. The SDK's paid-event callback
+/// reports what each impression earned; this logs it in the standard GA4 shape
+/// so revenue, ARPU and A/B test revenue goals work.
+/// If automatic logging ever starts on iOS, ad revenue in GA4 will double:
+/// compare GA4 with AdMob and remove this if so.
+enum AdRevenue {
+    static func log(_ value: AdValue, format: String, adUnitID: String, responseInfo: ResponseInfo?) {
+        Analytics.logEvent(AnalyticsEventAdImpression, parameters: [
+            AnalyticsParameterAdPlatform: "AdMob",
+            AnalyticsParameterAdSource: responseInfo?.loadedAdNetworkResponseInfo?.adSourceName ?? "AdMob",
+            AnalyticsParameterAdFormat: format,
+            AnalyticsParameterAdUnitName: adUnitID,
+            AnalyticsParameterCurrency: value.currencyCode,
+            AnalyticsParameterValue: value.value.doubleValue,
+            "precision": value.precision.rawValue,
+        ])
     }
 }
 

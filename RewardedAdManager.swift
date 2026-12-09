@@ -28,8 +28,9 @@ class RewardedAdManager: NSObject, ObservableObject, FullScreenContentDelegate {
     func preload() {
         Task {
             do {
-                rewardedAd = try await RewardedAd.load(with: adUnitID, request: Request())
-                rewardedAd?.fullScreenContentDelegate = self
+                let ad = try await RewardedAd.load(with: adUnitID, request: Request())
+                ad.fullScreenContentDelegate = self
+                rewardedAd = ad
                 isReady = true
                 print("[RewardedAd] loaded and ready")
             } catch {
@@ -77,6 +78,11 @@ class RewardedAdManager: NSObject, ObservableObject, FullScreenContentDelegate {
     }
 
     // MARK: FullScreenContentDelegate
+
+    func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+        AdRevenue.log(value, format: "rewarded", adUnitID: adUnitID,
+                      responseInfo: (ad as? RewardedAd)?.responseInfo)
+    }
 
     func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
         rewardedAd = nil

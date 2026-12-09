@@ -163,6 +163,11 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
         ])
     }
 
+    func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+        AdRevenue.log(value, format: "interstitial", adUnitID: adUnitID,
+                      responseInfo: (ad as? InterstitialAd)?.responseInfo)
+    }
+
     func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
         interstitial = nil
         loadedAt = nil
