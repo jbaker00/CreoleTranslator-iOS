@@ -14,6 +14,10 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
     // iOS keeps apps alive for days; without this, heavy users hit the
     // session cap once and never see interstitials again.
     static let sessionResetAfterBackground: TimeInterval = 30 * 60
+    // A preloaded interstitial expires about an hour after it loads, and
+    // AdMob counts the request but never pays for it. Reload a little
+    // before that so the ad we show is always one that can still serve.
+    static let maxAdAge: TimeInterval = 55 * 60
 
 #if DEBUG
     // Google's test unit — clicking real ads on our own devices risks AdMob invalid-traffic flags.
@@ -23,6 +27,8 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
 #endif
 
     private var interstitial: InterstitialAd?
+    private var loadedAt: Date?
+    private var isLoading = false
     private var translationCount = 0
     private var translationsSinceLastShow = 0
     private var shownThisSession = 0
@@ -45,6 +51,11 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
     }
 
     @objc private func willEnterForeground() {
+        // Replace an ad that went stale while the app sat in the background,
+        // so it is ready again by the next translation.
+        if dropIfStale() || interstitial == nil {
+            preload()
+        }
         guard let bg = backgroundedAt,
               Date().timeIntervalSince(bg) >= Self.sessionResetAfterBackground else { return }
         translationCount = 0
@@ -88,17 +99,41 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
     }
 
     func preload() {
+        // One load at a time, so a burst of calls doesn't fire extra requests.
+        guard !isLoading else { return }
+        isLoading = true
         Task {
+            defer { isLoading = false }
             do {
-                interstitial = try await InterstitialAd.load(with: adUnitID, request: Request())
-                interstitial?.fullScreenContentDelegate = self
+                let ad = try await InterstitialAd.load(with: adUnitID, request: Request())
+                ad.fullScreenContentDelegate = self
+                interstitial = ad
+                loadedAt = Date()
             } catch {
                 // No ad available; will retry on next preload() call
             }
         }
     }
 
+    /// Drops the preloaded ad if it is too old to serve. Returns true if it did.
+    @discardableResult
+    private func dropIfStale() -> Bool {
+        guard interstitial != nil,
+              let loadedAt,
+              Date().timeIntervalSince(loadedAt) >= Self.maxAdAge else { return false }
+        interstitial = nil
+        self.loadedAt = nil
+        return true
+    }
+
     private func showIfReady() {
+        // A stale ad would be a wasted show; reload and try again on the
+        // next translation (translationsSinceLastShow stays where it is).
+        if dropIfStale() {
+            Analytics.logEvent("interstitial_skipped", parameters: ["reason": "expired"])
+            preload()
+            return
+        }
         guard let ad = interstitial,
               let root = UIApplication.shared
                 .connectedScenes
@@ -130,11 +165,13 @@ class InterstitialAdManager: NSObject, ObservableObject, FullScreenContentDelega
 
     func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
         interstitial = nil
+        loadedAt = nil
         preload()
     }
 
     func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) {
         interstitial = nil
+        loadedAt = nil
         preload()
     }
 }
