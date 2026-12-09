@@ -389,9 +389,10 @@ class GroqService {
                       direction: TranslationDirection = .creoleToEnglish,
                       transcribeAs: String? = nil,
                       autoDirection: Bool = false,
+                      sttEngine: String? = creoleSttEngine,
                       resolveDirection: ((String) -> TranslationDirection)? = nil) async throws -> TranslationResult {
         // Step 1: Transcribe audio (gpt-transcribe for Creole, Whisper for English — see creoleSttEngine)
-        let (transcription, transcribeProvider) = try await transcribeAudio(fileURL: fileURL, language: transcribeAs ?? direction.sourceLanguage)
+        let (transcription, transcribeProvider) = try await transcribeAudio(fileURL: fileURL, language: transcribeAs ?? direction.sourceLanguage, engine: sttEngine)
         // gpt-transcribe declines rather than guesses; the proxy rejects empty text.
         if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || Self.isKnownHallucination(transcription) {
@@ -438,11 +439,11 @@ class GroqService {
         return request
     }
 
-    private func transcribeAudio(fileURL: URL, language: String) async throws -> (text: String, provider: String?) {
+    private func transcribeAudio(fileURL: URL, language: String, engine: String?) async throws -> (text: String, provider: String?) {
         var request = proxyRequest(url: transcriptionURL)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(language, forHTTPHeaderField: "x-language")
-        if let engine = creoleSttEngine { request.setValue(engine, forHTTPHeaderField: "x-stt-engine") }
+        if let engine { request.setValue(engine, forHTTPHeaderField: "x-stt-engine") }
         request.httpBody = try Data(contentsOf: fileURL)
 
         do {
