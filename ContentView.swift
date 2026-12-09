@@ -37,6 +37,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showLive = false
     @State private var liveLabsOn = LiveLabs.isEnabled
+    @ObservedObject private var liveStore = LiveProStore.shared
     // Remembered between launches: most people only ever translate one way,
     // and resetting to Creole → English each launch was the top cause of
     // wrong-direction input.
@@ -205,9 +206,8 @@ struct ContentView: View {
                 }
             Spacer(minLength: 8)
             if liveLabsOn {
-                headerButton("captions.bubble", label: "Live translation") {
-                    showLive = true
-                }
+                LiveEntryButton(isPro: liveStore.isPro) { showLive = true }
+                    .padding(.trailing, 4)
             }
             headerButton(showHistory ? "xmark" : "clock.arrow.circlepath", label: showHistory ? UIText.t("Close history", "Cerrar historial") : UIText.t("History", "Historial")) {
                 withAnimation {
@@ -899,7 +899,7 @@ struct ContentView: View {
     private func applyScreenshotScene() {
         if UserDefaults.standard.string(forKey: "shotInput") == "text" { inputMode = .text }
         if UserDefaults.standard.string(forKey: "shotInput") == "settings" { showSettings = true }
-        if UserDefaults.standard.string(forKey: "shotInput") == "live" { showLive = true }
+        if UserDefaults.standard.string(forKey: "shotInput")?.hasPrefix("live") == true { showLive = true }
         if ScreenshotMode.phrasebookCategory != nil {
             showPhrasebook = true
         } else if ScreenshotMode.scene == "talk" {

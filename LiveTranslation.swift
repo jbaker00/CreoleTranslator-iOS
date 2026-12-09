@@ -8,8 +8,9 @@
 //  (/v1/transcribe then /v1/translate), so the proxy's per-device daily limits
 //  and spend caps apply unchanged.
 //
-//  Not a user feature yet: shown only in Debug builds, or after a 3-second
-//  long press on the "Creole Translator" title (LiveLabs.isEnabled).
+//  Not a user feature yet: shown in Debug and TestFlight builds, or after a
+//  3-second long press on the "Creole Translator" title (LiveLabs.isEnabled).
+//  Paid plan, allowance and cost counter: LivePro.swift.
 //
 
 import SwiftUI
@@ -22,11 +23,7 @@ enum LiveLabs {
     private static let key = "liveLabsEnabled"
 
     static var isEnabled: Bool {
-#if DEBUG
-        return true
-#else
-        return UserDefaults.standard.bool(forKey: key)
-#endif
+        LiveProStore.isTestBuild || UserDefaults.standard.bool(forKey: key)
     }
 
     /// Hidden switch for Release/TestFlight builds (long press on the title).
@@ -39,11 +36,12 @@ enum LiveLabs {
 
 // MARK: - Quality tiers
 
-/// Which speech-to-text engine live mode uses. Translation is the proxy's
-/// production model (gpt-5.4-mini via OpenRouter) for both tiers; a "High"
-/// tier with a stronger translation model needs a proxy change first.
+/// Live quality tiers. The proxy reads the tier from the x-live header:
+/// it picks the speech-to-text engine (x-stt-engine) and, for High, a
+/// stronger translation model (gpt-5.5), and adds each call's cost to its
+/// live_usage ledger.
 enum LiveQuality: String, CaseIterable, Identifiable {
-    case low, standard
+    case low, standard, high
 
     var id: String { rawValue }
 
@@ -51,32 +49,42 @@ enum LiveQuality: String, CaseIterable, Identifiable {
         switch self {
         case .low: return "Low"
         case .standard: return "Standard"
+        case .high: return "High"
         }
     }
 
     var detail: String {
         switch self {
         case .low: return "Groq Whisper speech-to-text: cheapest, weaker on Kreyòl"
-        case .standard: return "OpenAI gpt-transcribe: best Kreyòl, about 5× the cost"
+        case .standard: return "OpenAI gpt-transcribe: best Kreyòl speech recognition"
+        case .high: return "gpt-transcribe + gpt-5.5 translation: most natural wording"
         }
     }
+
+    /// Free users get Low only.
+    var needsPro: Bool { self != .low }
 
     /// x-stt-engine header value; nil = proxy default (Groq Whisper).
     var sttEngine: String? {
         switch self {
         case .low: return nil
-        case .standard: return "gpt-transcribe"
+        case .standard, .high: return "gpt-transcribe"
         }
     }
 
+    /// High-quality seconds count double against the Pro allowance.
+    var allowanceWeight: Double { self == .high ? 2 : 1 }
+
     /// Estimated cost of one utterance (STT + translation), in US dollars.
-    /// Standard: observed ~$0.0017 per gpt-transcribe clip (proxy, Nov 2026).
-    /// Low: Groq whisper-large-v3 bills at least 10 s per request ($0.111/h).
-    /// Translation: gpt-5.4-mini ≈ $0.26 per 1,000 phrases.
+    /// STT: gpt-transcribe ~$0.0017 a clip (proxy, Nov 2026); Groq
+    /// whisper-large-v3 bills at least 10 s ($0.111/h) ≈ $0.00031.
+    /// Translation, billed by OpenRouter (Dec 2026): gpt-5.4-mini ≈ $0.00016,
+    /// gpt-5.5 (low reasoning) ≈ $0.0011; rounded up for longer sentences.
     var costPerUtterance: Double {
         switch self {
-        case .low: return 0.00031 + 0.00026
-        case .standard: return 0.0017 + 0.00026
+        case .low: return 0.00031 + 0.0002
+        case .standard: return 0.0017 + 0.0002
+        case .high: return 0.0017 + 0.0013
         }
     }
 }
@@ -103,14 +111,19 @@ final class LiveTranslator: ObservableObject {
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var level: Float = -160
     @Published private(set) var utterances = 0
+    @Published private(set) var sessionCost: Double = 0
+    @Published private(set) var remaining: TimeInterval = 0
     @Published var message: String?
+    /// Set when the free or Pro allowance runs out mid-session.
+    @Published var allowanceUsedUp = false
 
     var quality: LiveQuality = .standard
+    var isPro = false
+    var plan: LivePlan?
     var direction: TranslationDirection = .creoleToEnglish
     /// Picks the direction for a transcript (the main screen's auto-detect).
     var resolveDirection: ((String, TranslationDirection) -> TranslationDirection)?
 
-    var estimatedCost: Double { Double(utterances) * quality.costPerUtterance }
 
     private let engine = AVAudioEngine()
     private var segmenter: UtteranceSegmenter?
@@ -118,10 +131,21 @@ final class LiveTranslator: ObservableObject {
     private var startedAt: Date?
     private var nextID = 0
     private var inFlight = 0
+    private var lastTick: Date?
+
+    func refreshRemaining() {
+        remaining = LiveAllowance.remaining(isPro: isPro, plan: plan)
+    }
 
     func start() {
         guard !isRunning else { return }
         message = nil
+        if !isPro && quality.needsPro { quality = .low }
+        refreshRemaining()
+        guard remaining > 0 else {
+            allowanceUsedUp = true
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .measurement,
@@ -138,8 +162,8 @@ final class LiveTranslator: ObservableObject {
             message = "No microphone input available."
             return
         }
-        let segmenter = UtteranceSegmenter(format: format) { [weak self] url in
-            Task { @MainActor in self?.handle(url) }
+        let segmenter = UtteranceSegmenter(format: format) { [weak self] url, seconds in
+            Task { @MainActor in self?.handle(url, seconds: seconds) }
         } onLevel: { [weak self] db in
             Task { @MainActor in self?.level = db }
         }
@@ -157,12 +181,13 @@ final class LiveTranslator: ObservableObject {
 
         isRunning = true
         startedAt = Date()
+        lastTick = startedAt
         elapsed = 0
         UIApplication.shared.isIdleTimerDisabled = true
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        Analytics.logEvent("live_started", parameters: ["quality": quality.rawValue])
+        Analytics.logEvent("live_started", parameters: ["quality": quality.rawValue, "pro": isPro ? 1 : 0])
     }
 
     func stop(reason: String = "user") {
@@ -184,24 +209,42 @@ final class LiveTranslator: ObservableObject {
             "quality": quality.rawValue,
             "seconds": Int(elapsed),
             "utterances": utterances,
+            "pro": isPro ? 1 : 0,
+            AnalyticsParameterValue: sessionCost,
+            AnalyticsParameterCurrency: "USD",
         ])
     }
 
     func clear() {
         lines.removeAll()
         utterances = 0
+        sessionCost = 0
     }
 
     private func tick() {
         guard let startedAt else { return }
-        elapsed = Date().timeIntervalSince(startedAt)
+        let now = Date()
+        elapsed = now.timeIntervalSince(startedAt)
+        if let lastTick {
+            LiveAllowance.record(seconds: now.timeIntervalSince(lastTick), quality: quality, isPro: isPro, plan: plan)
+        }
+        lastTick = now
+        refreshRemaining()
+        if remaining <= 0 {
+            stop(reason: "allowance")
+            allowanceUsedUp = true
+            message = isPro
+                ? "You've used this period's live time. It resets with your plan."
+                : "That's today's 3 free minutes. Live Pro gives you hours."
+            return
+        }
         if elapsed >= Self.maxSession {
             stop(reason: "session_limit")
             message = "Stopped after \(Int(Self.maxSession / 60)) minutes. Tap Start to keep going."
         }
     }
 
-    private func handle(_ url: URL) {
+    private func handle(_ url: URL, seconds: TimeInterval) {
         let id = nextID
         nextID += 1
         lines.append(LiveLine(id: id))
@@ -219,9 +262,13 @@ final class LiveTranslator: ObservableObject {
                 let result = try await GroqService().processAudio(
                     fileURL: url, direction: fallback,
                     transcribeAs: Language.creole.code, autoDirection: true,
-                    sttEngine: quality.sttEngine
+                    sttEngine: quality.sttEngine,
+                    liveHeaders: ["x-live": quality.rawValue,
+                                  "x-audio-seconds": String(format: "%.1f", seconds)]
                 ) { transcript in resolve?(transcript, fallback) ?? fallback }
                 utterances += 1
+                sessionCost += quality.costPerUtterance
+                LiveCostLedger.add(quality.costPerUtterance)
                 update(id) {
                     $0.original = result.transcription
                     $0.translation = result.translation
@@ -231,6 +278,9 @@ final class LiveTranslator: ObservableObject {
                 }
             } catch GroqError.nothingHeard {
                 lines.removeAll { $0.id == id }
+                let stt = quality.costPerUtterance - (quality == .high ? 0.0013 : 0.0002)
+                sessionCost += stt
+                LiveCostLedger.add(stt)
             } catch {
                 lines.removeAll { $0.id == id }
                 let text = error.localizedDescription
@@ -266,7 +316,7 @@ final class UtteranceSegmenter {
     private let preRoll: TimeInterval = 0.3
 
     private let format: AVAudioFormat
-    private let onUtterance: (URL) -> Void
+    private let onUtterance: (URL, TimeInterval) -> Void
     private let onLevel: (Float) -> Void
 
     private var file: AVAudioFile?
@@ -277,7 +327,7 @@ final class UtteranceSegmenter {
     private var preBuffers: [AVAudioPCMBuffer] = []
     private var lastLevelReport = Date.distantPast
 
-    init(format: AVAudioFormat, onUtterance: @escaping (URL) -> Void, onLevel: @escaping (Float) -> Void) {
+    init(format: AVAudioFormat, onUtterance: @escaping (URL, TimeInterval) -> Void, onLevel: @escaping (Float) -> Void) {
         self.format = format
         self.onUtterance = onUtterance
         self.onLevel = onLevel
@@ -349,9 +399,10 @@ final class UtteranceSegmenter {
 
     private func finish() {
         let enough = speech >= minSpeech
+        let duration = length
         file = nil // closes the file
         if let url {
-            if enough { onUtterance(url) } else { try? FileManager.default.removeItem(at: url) }
+            if enough { onUtterance(url, duration) } else { try? FileManager.default.removeItem(at: url) }
         }
         url = nil
         speech = 0
@@ -375,13 +426,21 @@ final class UtteranceSegmenter {
 
 struct LiveTranslationView: View {
     @StateObject private var live = LiveTranslator()
+    @ObservedObject private var store = LiveProStore.shared
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("liveQuality") private var qualityRaw = LiveQuality.standard.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("liveQuality") private var qualityRaw = LiveQuality.low.rawValue
+    @State private var showPaywall = false
+    @State private var showCostInfo = false
+    @State private var pulse = false
 
     let direction: TranslationDirection
     let resolveDirection: (String, TranslationDirection) -> TranslationDirection
 
-    private var quality: LiveQuality { LiveQuality(rawValue: qualityRaw) ?? .standard }
+    private var quality: LiveQuality {
+        let q = LiveQuality(rawValue: qualityRaw) ?? .low
+        return q.needsPro && !store.isPro ? .low : q
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -395,10 +454,26 @@ struct LiveTranslationView: View {
         .onAppear {
             live.direction = direction
             live.resolveDirection = resolveDirection
-            live.quality = quality
+            syncPlan()
+#if DEBUG
+            if UserDefaults.standard.string(forKey: "shotInput") == "livepaywall" { showPaywall = true }
+#endif
             Analytics.logEvent(AnalyticsEventScreenView, parameters: [AnalyticsParameterScreenName: "live"])
         }
+        .onChangeCompat(of: store.isPro) { _ in syncPlan() }
+        .onChangeCompat(of: live.allowanceUsedUp) { used in
+            if used && !store.isPro { showPaywall = true }
+            live.allowanceUsedUp = false
+        }
         .onDisappear { live.stop(reason: "closed") }
+        .sheet(isPresented: $showPaywall, onDismiss: syncPlan) { LivePaywallView() }
+    }
+
+    private func syncPlan() {
+        live.isPro = store.isPro
+        live.plan = store.activePlan
+        live.quality = quality
+        live.refreshRemaining()
     }
 
     private var header: some View {
@@ -409,10 +484,10 @@ struct LiveTranslationView: View {
                 }
                 .accessibilityLabel("Close live translation")
                 Spacer()
-                VStack(spacing: 2) {
-                    Text("Live translation").font(.headline)
+                VStack(spacing: 4) {
+                    statusPill
                     Text("\(direction.source.flag) \(direction.source.nativeName) ⇄ \(direction.target.flag) \(direction.target.nativeName)")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption).foregroundColor(Color(white: 0.68))
                 }
                 Spacer()
                 Button { live.clear() } label: {
@@ -421,17 +496,65 @@ struct LiveTranslationView: View {
                 .disabled(live.isRunning || live.lines.isEmpty)
                 .accessibilityLabel("Clear captions")
             }
-            Picker("Quality", selection: $qualityRaw) {
-                ForEach(LiveQuality.allCases) { Text($0.label).tag($0.rawValue) }
+            HStack(spacing: 6) {
+                ForEach(LiveQuality.allCases) { q in qualityButton(q) }
             }
-            .pickerStyle(.segmented)
             .disabled(live.isRunning)
-            .onChangeCompat(of: qualityRaw) { _ in live.quality = quality }
-            Text(quality.detail).font(.caption2).foregroundColor(.secondary)
+            Text(quality.detail).font(.caption2).foregroundColor(Color(white: 0.68))
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .foregroundColor(.white)
+    }
+
+    /// "● LIVE" while listening, outlined "Paused" otherwise.
+    @ViewBuilder
+    private var statusPill: some View {
+        if live.isRunning {
+            HStack(spacing: 5) {
+                Circle().fill(Color.white).frame(width: 7, height: 7)
+                    .opacity(pulse ? 0.35 : 1)
+                Text("LIVE").font(.caption.weight(.bold))
+            }
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(Capsule().fill(Color.recordingRed))
+            .foregroundColor(.white)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Listening")
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { pulse = true }
+            }
+            .onDisappear { pulse = false }
+        } else {
+            Text(UIText.t("Live translation", "Traducción en vivo"))
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .overlay(Capsule().stroke(Color(white: 0.68), lineWidth: 1))
+                .foregroundColor(Color(white: 0.68))
+        }
+    }
+
+    private func qualityButton(_ q: LiveQuality) -> some View {
+        let on = quality == q
+        let locked = q.needsPro && !store.isPro
+        return Button {
+            if locked { showPaywall = true } else { qualityRaw = q.rawValue; live.quality = q }
+        } label: {
+            HStack(spacing: 4) {
+                Text(q.label).font(.subheadline.weight(.semibold))
+                if locked {
+                    Image(systemName: "crown.fill").font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(red: 1, green: 0.84, blue: 0.04))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .background(RoundedRectangle(cornerRadius: 9).fill(on ? Color.accentFill : Color.white.opacity(0.1)))
+            .foregroundColor(.white)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(q.label + (locked ? ", Live Pro" : ""))
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private var captions: some View {
@@ -441,7 +564,7 @@ struct LiveTranslationView: View {
                     if live.lines.isEmpty {
                         Text(live.isRunning ? "Listening… speak normally and pause between sentences."
                                             : "Tap Start. Each sentence is translated when the speaker pauses.")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(Color(white: 0.68))
                             .padding(.top, 40)
                             .frame(maxWidth: .infinity)
                             .multilineTextAlignment(.center)
@@ -465,13 +588,13 @@ struct LiveTranslationView: View {
         if line.pending {
             HStack(spacing: 8) {
                 ProgressView().tint(.white)
-                Text("Translating…").foregroundColor(.secondary)
+                Text("Translating…").foregroundColor(Color(white: 0.68))
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(line.source?.flag ?? "") \(line.original)")
                     .font(.subheadline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(Color(white: 0.68))
                 Text("\(line.target?.flag ?? "") \(line.translation)")
                     .font(.title3.weight(.semibold))
                     .foregroundColor(.white)
@@ -489,11 +612,16 @@ struct LiveTranslationView: View {
             HStack {
                 Text(timeString(live.elapsed)).monospacedDigit()
                 Spacer()
-                Text(String(format: "%d sentences · ≈ $%.3f", live.utterances, live.estimatedCost))
-                    .monospacedDigit()
+                Text(remainingString).monospacedDigit()
+                if !store.isPro {
+                    Button(UIText.t("Get more", "Más tiempo")) { showPaywall = true }
+                        .font(.caption.weight(.semibold))
+                }
             }
             .font(.caption)
-            .foregroundColor(.secondary)
+            .foregroundColor(Color(white: 0.68))
+
+            if LiveProStore.isTestBuild { costCounter }
 
             LevelBar(db: live.level).frame(height: 6)
 
@@ -504,12 +632,37 @@ struct LiveTranslationView: View {
                       systemImage: live.isRunning ? "stop.fill" : "waveform")
                     .font(.title3.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 56)
-                    .background(live.isRunning ? Color.red : Color.blue)
+                    .background(live.isRunning ? Color.recordingRed : Color.accentFill)
                     .foregroundColor(.white)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
             }
         }
         .padding(16)
+    }
+
+    /// Test builds only: what live mode is costing, estimated on this phone.
+    /// FirebaseViewer › Live Cost shows the billed total from the proxy.
+    private var costCounter: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "dollarsign.circle")
+            Text(String(format: "This session $%.3f · Today $%.3f · All $%.2f",
+                        live.sessionCost, LiveCostLedger.today, LiveCostLedger.total))
+                .monospacedDigit()
+            Spacer(minLength: 0)
+            Text("\(live.utterances) sent").monospacedDigit()
+        }
+        .font(.caption2)
+        .foregroundColor(Color(red: 0.55, green: 0.9, blue: 0.55))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(String(format: "Live cost: this session %.3f dollars, today %.3f, all time %.2f",
+                                   live.sessionCost, LiveCostLedger.today, LiveCostLedger.total))
+    }
+
+    private var remainingString: String {
+        let s = Int(live.remaining)
+        let left = s >= 3600 ? String(format: "%dh %02dm", s / 3600, (s % 3600) / 60)
+                             : String(format: "%d:%02d", s / 60, s % 60)
+        return store.isPro ? "\(left) left" : "\(left) free today"
     }
 
     private func timeString(_ t: TimeInterval) -> String {

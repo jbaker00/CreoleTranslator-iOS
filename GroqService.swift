@@ -390,9 +390,10 @@ class GroqService {
                       transcribeAs: String? = nil,
                       autoDirection: Bool = false,
                       sttEngine: String? = creoleSttEngine,
+                      liveHeaders: [String: String] = [:],
                       resolveDirection: ((String) -> TranslationDirection)? = nil) async throws -> TranslationResult {
         // Step 1: Transcribe audio (gpt-transcribe for Creole, Whisper for English — see creoleSttEngine)
-        let (transcription, transcribeProvider) = try await transcribeAudio(fileURL: fileURL, language: transcribeAs ?? direction.sourceLanguage, engine: sttEngine)
+        let (transcription, transcribeProvider) = try await transcribeAudio(fileURL: fileURL, language: transcribeAs ?? direction.sourceLanguage, engine: sttEngine, extraHeaders: liveHeaders)
         // gpt-transcribe declines rather than guesses; the proxy rejects empty text.
         if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || Self.isKnownHallucination(transcription) {
@@ -401,7 +402,7 @@ class GroqService {
 
         // Step 2: Translate — in the detected direction if the caller asks
         let direction = resolveDirection?(transcription) ?? direction
-        let translated = try await translateText(transcription, direction: direction, source: .voice, autoDirection: autoDirection)
+        let translated = try await translateText(transcription, direction: direction, source: .voice, autoDirection: autoDirection, extraHeaders: liveHeaders)
 
         // If either leg used its fallback, surface that — it's the more useful signal.
         // (Engine-agnostic: the proxy tags every backup engine with "-fallback".)
@@ -439,8 +440,10 @@ class GroqService {
         return request
     }
 
-    private func transcribeAudio(fileURL: URL, language: String, engine: String?) async throws -> (text: String, provider: String?) {
+    private func transcribeAudio(fileURL: URL, language: String, engine: String?,
+                                 extraHeaders: [String: String] = [:]) async throws -> (text: String, provider: String?) {
         var request = proxyRequest(url: transcriptionURL)
+        for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(language, forHTTPHeaderField: "x-language")
         if let engine { request.setValue(engine, forHTTPHeaderField: "x-stt-engine") }
@@ -473,8 +476,10 @@ class GroqService {
     }
 
     private func translateText(_ text: String, direction: TranslationDirection, source: TranslationSource,
-                               autoDirection: Bool) async throws -> (text: String, provider: String?, sampleId: String?, direction: TranslationDirection) {
+                               autoDirection: Bool,
+                               extraHeaders: [String: String] = [:]) async throws -> (text: String, provider: String?, sampleId: String?, direction: TranslationDirection) {
         var request = proxyRequest(url: translateURL)
+        for (k, v) in extraHeaders where k != "x-audio-seconds" { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "text": text,
