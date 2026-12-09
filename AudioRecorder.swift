@@ -24,6 +24,11 @@ class AudioRecorder: NSObject, ObservableObject {
     static let warnAfter: TimeInterval = 20
     // Shorter clips are almost always accidental taps; don't send them.
     static let minDuration: TimeInterval = 0.6
+    // Loudest moment of a clip, in dBFS (0 = max, -160 = digital silence).
+    // Speech near the phone peaks around -25…-5; a quiet room around -55…-45.
+    // A clip that never got above this is silence (dead or borrowed mic, e.g.
+    // the phone driven from a Mac); speech-to-text would only make text up.
+    static let silenceThresholdDB: Float = -50
 
     @Published var isRecording = false
     @Published var elapsed: TimeInterval = 0
@@ -36,6 +41,11 @@ class AudioRecorder: NSObject, ObservableObject {
     private var audioRecorder: AVAudioRecorder?
     private var isStarting = false
     private var progressTimer: Timer?
+    private var peakPower: Float = -160
+    /// Loudest level (dBFS) the last finished recording reached.
+    private(set) var lastPeakPower: Float = -160
+    /// True when the last finished recording never rose above silenceThresholdDB.
+    var lastClipWasSilent: Bool { lastPeakPower < Self.silenceThresholdDB }
     private var recordingSession: AVAudioSession
 
     override init() {
@@ -79,6 +89,7 @@ class AudioRecorder: NSObject, ObservableObject {
                     self.audioRecorder = recorder
                     self.isRecording = true
                     self.elapsed = 0
+                    self.peakPower = -160
                     self.lastRecordingURL = recorder.url
                     self.lastError = nil
                     self.startProgressTimer()
@@ -147,6 +158,8 @@ class AudioRecorder: NSObject, ObservableObject {
     func stopRecording() -> URL? {
         guard let recorder = audioRecorder, recorder.isRecording else { return nil }
         let duration = recorder.currentTime
+        samplePeak(recorder)
+        lastPeakPower = peakPower
         recorder.stop()
         stopProgressTimer()
         DispatchQueue.main.async { self.isRecording = false }
@@ -172,11 +185,17 @@ class AudioRecorder: NSObject, ObservableObject {
         stopProgressTimer()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, let recorder = self.audioRecorder, recorder.isRecording else { return }
+            self.samplePeak(recorder)
             self.elapsed = min(recorder.currentTime, Self.maxDuration)
             if recorder.currentTime >= Self.maxDuration, let url = self.stopRecording() {
                 self.onAutoStop?(url)
             }
         }
+    }
+
+    private func samplePeak(_ recorder: AVAudioRecorder) {
+        recorder.updateMeters()
+        peakPower = max(peakPower, recorder.peakPower(forChannel: 0))
     }
 
     private func stopProgressTimer() {

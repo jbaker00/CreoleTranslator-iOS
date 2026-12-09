@@ -326,6 +326,37 @@ enum GroqError: LocalizedError {
 }
 
 class GroqService {
+    /// Stock lines Whisper makes up for silence or noise, learned from subtitle
+    /// credits in its training data. A transcript that is only one of these
+    /// (ignoring case and punctuation) means nothing was really said.
+    private static let hallucinations: [String] = [
+        "sous-titrage société radio-canada",
+        "sous-titrage st' 501",
+        "sous-titres réalisés par la communauté d'amara.org",
+        "sous-titres réalisés para la communauté d'amara.org",
+        "subtitles by the amara.org community",
+        "subtítulos realizados por la comunidad de amara.org",
+        "subtítulos por la comunidad de amara.org",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "like and subscribe",
+        "merci d'avoir regardé",
+        "gracias por ver el video",
+        "subtitles by",
+    ]
+
+    static func isKnownHallucination(_ text: String) -> Bool {
+        func norm(_ s: String) -> String {
+            s.lowercased()
+             .components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted).joined()
+             .split(separator: " ").joined(separator: " ")
+        }
+        let t = norm(text)
+        guard !t.isEmpty else { return false }
+        return hallucinations.contains { norm($0) == t }
+    }
+
     private static let proxyBase = "https://us-central1-jbaker-api-proxy.cloudfunctions.net/api"
     private let transcriptionURL = URL(string: "\(proxyBase)/v1/transcribe")!
     private let translateURL = URL(string: "\(proxyBase)/v1/translate")!
@@ -362,7 +393,8 @@ class GroqService {
         // Step 1: Transcribe audio (gpt-transcribe for Creole, Whisper for English — see creoleSttEngine)
         let (transcription, transcribeProvider) = try await transcribeAudio(fileURL: fileURL, language: transcribeAs ?? direction.sourceLanguage)
         // gpt-transcribe declines rather than guesses; the proxy rejects empty text.
-        if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if transcription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || Self.isKnownHallucination(transcription) {
             throw GroqError.nothingHeard
         }
 

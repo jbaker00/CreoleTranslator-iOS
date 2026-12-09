@@ -1105,8 +1105,14 @@ struct ContentView: View {
         isProcessing = true
         errorMessage = nil
 
+        // Silence: don't upload it. Speech-to-text invents text for silent clips
+        // (Whisper's "Sous-titrage Société Radio-Canada").
+        let silent = audioRecorder.lastClipWasSilent
+        let peakDB = Int(audioRecorder.lastPeakPower.rounded())
+
         Task {
             do {
+                if silent { throw GroqError.nothingHeard }
                 let groqService = GroqService()
                 let fallback = translationDirection
                 // Always transcribed by the Creole engine: it writes down
@@ -1134,7 +1140,10 @@ struct ContentView: View {
                         // Not a failure: the engine heard nothing it could transcribe.
                         errorMessage = nil
                         statusMessage = "🎤 \(error.localizedDescription)"
-                        Analytics.logEvent("stt_nothing_heard", parameters: nil)
+                        Analytics.logEvent("stt_nothing_heard", parameters: [
+                            "reason": silent ? "silent_clip" : "empty_transcript",
+                            "peak_db": peakDB,
+                        ])
                     } else {
                         errorMessage = "Error: \(error.localizedDescription)"
                         statusMessage = ""
